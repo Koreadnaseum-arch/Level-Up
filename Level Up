@@ -1,0 +1,442 @@
+const express = require('express')
+const bodyParser = require('body-parser')
+const cors = require('cors')
+const fs = require('fs')
+const path = require('path')
+const bcrypt = require('bcryptjs')
+const jwt = require('jsonwebtoken')
+const { v4: uuidv4 } = require('uuid')
+const dbpg = require('./db_pg')
+const dbfirebase = require('./db_firebase')
+
+const DB_PATH = path.join(__dirname, 'db.json')
+const JWT_SECRET = 'dev-secret-habit-hero' // change in production
+
+function readDB(){
+  try{return JSON.parse(fs.readFileSync(DB_PATH,'utf8'))}catch(e){return {users:[],states:[],logs:[]}}
+}
+function writeDB(db){fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf8')}
+
+const app = express()
+app.use(cors())
+app.use(bodyParser.json({limit:'1mb'}))
+
+// Serve art static files
+app.use('/art', express.static(path.join(__dirname, '..', 'art')))
+
+// File upload handling
+const multer = require('multer')
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 1024*200 } }) // 200kb per file
+
+function authMiddleware(req,res,next){
+  const h = req.headers.authorization
+  if(!h) return res.status(401).json({error:'Missing auth'})
+  const parts = h.split(' ')
+  if(parts.length!==2) return res.status(401).json({error:'Invalid auth'})
+  const token = parts[1]
+  try{
+    const payload = jwt.verify(token, JWT_SECRET)
+    req.user = payload
+    next()
+  }catch(e){return res.status(401).json({error:'Invalid token'})}
+}
+
+app.post('/api/register', async (req,res)=>{
+  const {email,password} = req.body
+  if(!email || !password) return res.status(400).json({error:'email+password required'})
+  const db = readDB()
+  if(db.users.find(u=>u.email===email)) return res.status(400).json({error:'email exists'})
+  const hash = await bcrypt.hash(password, 10)
+  const id = uuidv4()
+  const user = {id, email, passwordHash: hash, profile:{}, createdAt: Date.now()}
+  db.users.push(user)
+  writeDB(db)
+  const token = jwt.sign({id, email}, JWT_SECRET, {expiresIn:'30d'})
+  res.json({token, id})
+})
+
+app.post('/api/login', async (req,res)=>{
+  const {email,password} = req.body
+  if(!email || !password) return res.status(400).json({error:'email+password required'})
+  const db = readDB()
+  const user = db.users.find(u=>u.email===email)
+  if(!user) return res.status(400).json({error:'invalid credentials'})
+  const ok = await bcrypt.compare(password, user.passwordHash)
+  if(!ok) return res.status(400).json({error:'invalid credentials'})
+  const token = jwt.sign({id:user.id, email:user.email}, JWT_SECRET, {expiresIn:'30d'})
+  res.json({token, id: user.id})
+})
+
+app.get('/api/profile', authMiddleware, (req,res)=>{
+  const db = readDB()
+  const user = db.users.find(u=>u.id === req.user.id)
+  if(!user) return res.status(404).json({error:'user not found'})
+  res.json({id:user.id, email:user.email, profile: user.profile || {}})
+})
+
+app.post('/api/profile', authMiddleware, (req,res)=>{
+  const db = readDB()
+  const user = db.users.find(u=>u.id === req.user.id)
+  if(!user) return res.status(404).json({error:'user not found'})
+  user.profile = Object.assign(user.profile||{}, req.body.profile||{})
+  writeDB(db)
+  res.json({ok:true})
+})
+
+app.get('/api/state', authMiddleware, (req,res)=>{
+  const db = readDB()
+  const st = db.states.find(s=>s.userId === req.user.id)
+  res.json({state: st ? st.state : null})
+})
+
+app.post('/api/state', authMiddleware, (req,res)=>{
+  const db = readDB()
+  const existing = db.states.find(s=>s.userId === req.user.id)
+  if(existing){ existing.state = req.body.state; existing.updatedAt = Date.now() }
+  else { db.states.push({userId: req.user.id, state: req.body.state, updatedAt: Date.now()}) }
+  writeDB(db)
+  res.json({ok:true})
+})
+
+app.post('/api/log', authMiddleware, (req,res)=>{
+  const db = readDB()
+  db.logs.push({userId: req.user.id, event: req.body.event || 'unknown', at: Date.now(), meta: req.body.meta||{}})
+  // keep last 1000 logs
+  if(db.logs.length > 5000) db.logs = db.logs.slice(-5000)
+  writeDB(db)
+  res.json({ok:true})
+})
+
+// List art folders and files
+app.get('/api/art/list', (req, res) => {
+  const ART_DIR = path.join(__dirname, '..', 'art')
+  try{
+    const folders = fs.readdirSync(ART_DIR, { withFileTypes: true }).filter(d=>d.isDirectory()).map(d=>d.name)
+    const result = folders.map(f => {
+      const folder = path.join(ART_DIR, f)
+      const files = fs.readdirSync(folder).filter(fn=>fn.toLowerCase().endsWith('.svg'))
+      const metaPath = path.join(folder, 'meta.json')
+      let meta = null
+      if(fs.existsSync(metaPath)){
+        try{ meta = JSON.parse(fs.readFileSync(metaPath,'utf8')) }catch(e){meta=null}
+      }
+      return { folder: f, files, meta }
+    })
+    res.json(result)
+  }catch(e){ res.status(500).json({error:'failed to list art', details: String(e)}) }
+})
+
+// Upload an SVG file into a folder (admin-like endpoint). Requires auth.
+app.post('/api/art/upload', authMiddleware, upload.single('file'), (req,res)=>{
+  const folder = req.body.folder || 'sample_assets'
+  if(!req.file) return res.status(400).json({error:'file required'})
+  const sanitized = path.basename(folder)
+  const targetDir = path.join(__dirname, '..', 'art', sanitized)
+  if(!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true })
+  const filename = path.basename(req.file.originalname)
+  const outPath = path.join(targetDir, filename)
+  fs.writeFileSync(outPath, req.file.buffer)
+  res.json({ok:true, path: `/art/${sanitized}/${filename}`})
+})
+
+app.get('/api/ads', (req,res)=>{
+  // simple ad config: frequency in minutes
+  res.json({rewarded:true, interstitialEveryMinutes:60})
+})
+
+// Verify rewarded ad and award reward server-side (basic duplicate protection)
+app.post('/api/ad/verify', authMiddleware, (req, res) => {
+  const { ad_event_id, provider, reward } = req.body
+  if (!ad_event_id) return res.status(400).json({ error: 'ad_event_id required' })
+
+  const userId = req.user.id
+  const now = Date.now()
+  const granted = !!reward
+  const coins = granted ? (parseInt(reward, 10) || 25) : 0
+
+  // If Postgres is enabled, use it for idempotent ad recording
+  if (dbfirebase.enabled) {
+    (async () => {
+      const exists = await dbfirebase.findAdByEvent(userId, ad_event_id).catch(()=>null)
+      if (exists) return res.status(409).json({ error: 'duplicate ad event' })
+      const rec = { id: uuidv4(), userId, ad_event_id, provider: provider || 'unknown', watched: true, reward_granted: granted, coins: coins, at: now }
+      await dbfirebase.insertAdRecord(rec)
+      await dbfirebase.insertLog({ userId, event: 'ad_verified', meta: { ad_event_id, provider, reward: coins }, at: now })
+      let st = await dbfirebase.findState(userId)
+      if (!st) st = { xp: 0, coins: coins, createdAt: now, updatedAt: now }
+      else if (granted) st.coins = (st.coins || 0) + coins
+      await dbfirebase.upsertState(userId, st)
+      return res.json({ ok: true, coins: st.coins })
+    })().catch(err => { console.error(err); res.status(500).json({ error: 'db error' }) })
+    return
+  }
+
+  if (dbpg.enabled) {
+    (async () => {
+      const exists = await dbpg.findAdByEvent(userId, ad_event_id).catch(()=>null)
+      if (exists) return res.status(409).json({ error: 'duplicate ad event' })
+      const rec = { id: uuidv4(), userId, ad_event_id, provider: provider || 'unknown', watched: true, reward_granted: granted, coins: coins, at: now }
+      await dbpg.insertAdRecord(rec)
+      await dbpg.insertLog({ userId, event: 'ad_verified', meta: { ad_event_id, provider, reward: coins }, at: now })
+      // update state
+      let st = await dbpg.findState(userId)
+      if (!st) st = { xp: 0, coins: coins, createdAt: now, updatedAt: now }
+      else if (granted) st.coins = (st.coins || 0) + coins
+      await dbpg.upsertState(userId, st)
+      return res.json({ ok: true, coins: st.coins })
+    })().catch(err => { console.error(err); res.status(500).json({ error: 'db error' }) })
+    return
+  }
+
+  // fallback file-db path
+  const db = readDB()
+  const userIdLocal = userId
+  db.ads = db.ads || []
+  if (db.ads.find(a => a.userId === userIdLocal && a.ad_event_id === ad_event_id)) {
+    return res.status(409).json({ error: 'duplicate ad event' })
+  }
+  db.ads.push({ id: uuidv4(), userId: userIdLocal, ad_event_id, provider: provider || 'unknown', watched: true, reward_granted: granted, coins: coins, at: now })
+  let st = db.states.find(s => s.userId === userIdLocal)
+  if (!st) {
+    st = { userId: userIdLocal, state: { xp: 0, coins: coins, createdAt: now, updatedAt: now } }
+    db.states.push(st)
+  } else if (granted) {
+    st.state.coins = (st.state.coins || 0) + coins
+    st.updatedAt = now
+  }
+  db.logs = db.logs || []
+  db.logs.push({ userId: userIdLocal, event: 'ad_verified', ad_event_id, provider, reward: coins, at: now })
+  writeDB(db)
+  res.json({ ok: true, coins: st.state.coins })
+})
+
+const port = process.env.PORT || 4000
+app.listen(port, ()=>console.log('Server listening on', port))
+
+// --- TASK COMPLETE endpoint with basic anti-fraud checks
+app.post('/api/task/complete', authMiddleware, (req, res) => {
+  const { task_key, proof, source } = req.body
+  if (!task_key) return res.status(400).json({ error: 'task_key required' })
+
+  const taskKey = task_key
+  const taskDb = readDB()
+  const task = (taskDb.tasks || []).find(t => t.key === taskKey)
+  if (!task) return res.status(400).json({ error: 'unknown task' })
+
+  // If Postgres is enabled, perform the operation using Postgres for state/logs
+  if (dbfirebase.enabled) {
+    (async () => {
+      const userId = req.user.id
+      const now = Date.now()
+      const oneHourAgo = now - 60 * 60 * 1000
+      try {
+        const recentSameCount = await dbfirebase.countRecentTaskLogs(userId, taskKey, oneHourAgo)
+        if (recentSameCount >= 10) return res.status(429).json({ error: 'too many submissions for this task type recently' })
+
+        const startOfDay = new Date().setHours(0,0,0,0)
+        const dailyXp = await dbfirebase.sumDailyXp(userId, startOfDay)
+        const DAILY_CAP = 10000
+
+        let xpAward = task.base_xp || 10
+        if (task.verification === 'auto' && !proof) return res.status(400).json({ error: 'proof required for this task' })
+        if (dailyXp + xpAward > DAILY_CAP) return res.status(400).json({ error: 'daily xp cap exceeded' })
+
+        let coinsAward = Math.floor(xpAward / 5)
+
+        let state = await dbfirebase.findState(userId)
+        if (!state) state = { xp: 0, coins: 0, createdAt: now, updatedAt: now, streak: { lastDay: null, current: 0 } }
+
+        state.streak = state.streak || { lastDay: null, current: 0 }
+        const todayKey = new Date(now).toISOString().slice(0,10)
+        const yesterdayKey = new Date(now - 24*60*60*1000).toISOString().slice(0,10)
+        const lastDay = state.streak.lastDay
+        if (lastDay !== todayKey) {
+          if (lastDay === yesterdayKey) state.streak.current = (state.streak.current || 0) + 1
+          else state.streak.current = 1
+          state.streak.lastDay = todayKey
+        }
+        const streakDays = state.streak.current || 0
+        let streakMultiplier = 0
+        if (streakDays >= 30) streakMultiplier = 1.0
+        else if (streakDays >= 14) streakMultiplier = 0.5
+        else if (streakDays >= 7) streakMultiplier = 0.2
+
+        const extraXp = Math.floor(xpAward * streakMultiplier)
+        const extraCoins = Math.floor(coinsAward * streakMultiplier)
+        xpAward = xpAward + extraXp
+        coinsAward = coinsAward + extraCoins
+
+        state.xp = (state.xp || 0) + xpAward
+        state.coins = (state.coins || 0) + coinsAward
+        state.updatedAt = now
+
+        await dbfirebase.upsertState(userId, state)
+        await dbfirebase.insertTaskLog({ id: (require('uuid').v4)(), userId, task_key: taskKey, xp_awarded: xpAward, coins_awarded: coinsAward, source: source || 'manual', proof: proof || null, at: now, streak: state.streak })
+        await dbfirebase.insertLog({ userId, event: 'task_complete', meta: { task_key: taskKey, xp_awarded: xpAward, streak: state.streak }, at: now })
+
+        return res.json({ ok: true, xp: state.xp, coins: state.coins, streak: state.streak })
+      } catch (err) {
+        console.error('firebase task complete error', err)
+        return res.status(500).json({ error: 'db error' })
+      }
+    })().catch(e=>{ console.error(e); res.status(500).json({error:'internal'}) })
+    return
+  }
+
+  if (dbpg.enabled) {
+    (async () => {
+      const userId = req.user.id
+      const now = Date.now()
+
+      // anti-fraud: identical submissions limit (10 per hour)
+      const oneHourAgo = now - 60 * 60 * 1000
+      try {
+        const recentSame = await dbpg.query('select count(*)::int as c from task_logs where user_id=$1 and task_key=$2 and created_at >= to_timestamp($3/1000.0)', [userId, taskKey, oneHourAgo])
+        if (recentSame && recentSame.rows && recentSame.rows[0] && recentSame.rows[0].c >= 10) return res.status(429).json({ error: 'too many submissions for this task type recently' })
+
+        // daily XP cap
+        const startOfDay = new Date().setHours(0,0,0,0)
+        const dailyXpRow = await dbpg.query('select coalesce(sum(xp_awarded),0) as s from task_logs where user_id=$1 and created_at >= to_timestamp($2/1000.0)', [userId, startOfDay])
+        const dailyXp = (dailyXpRow && dailyXpRow.rows && dailyXpRow.rows[0]) ? parseInt(dailyXpRow.rows[0].s || 0,10) : 0
+        const DAILY_CAP = 10000
+
+        let xpAward = task.base_xp || 10
+        if (task.verification === 'auto' && !proof) return res.status(400).json({ error: 'proof required for this task' })
+        if (dailyXp + xpAward > DAILY_CAP) return res.status(400).json({ error: 'daily xp cap exceeded' })
+
+        let coinsAward = Math.floor(xpAward / 5)
+
+        // load or create state
+        let state = await dbpg.findState(userId)
+        if (!state) state = { xp: 0, coins: 0, createdAt: now, updatedAt: now, streak: { lastDay: null, current: 0 } }
+
+        // streak update
+        state.streak = state.streak || { lastDay: null, current: 0 }
+        const todayKey = new Date(now).toISOString().slice(0,10)
+        const yesterdayKey = new Date(now - 24*60*60*1000).toISOString().slice(0,10)
+        const lastDay = state.streak.lastDay
+        if (lastDay !== todayKey) {
+          if (lastDay === yesterdayKey) state.streak.current = (state.streak.current || 0) + 1
+          else state.streak.current = 1
+          state.streak.lastDay = todayKey
+        }
+        const streakDays = state.streak.current || 0
+        let streakMultiplier = 0
+        if (streakDays >= 30) streakMultiplier = 1.0
+        else if (streakDays >= 14) streakMultiplier = 0.5
+        else if (streakDays >= 7) streakMultiplier = 0.2
+
+        const extraXp = Math.floor(xpAward * streakMultiplier)
+        const extraCoins = Math.floor(coinsAward * streakMultiplier)
+        xpAward = xpAward + extraXp
+        coinsAward = coinsAward + extraCoins
+
+        // apply to state
+        state.xp = (state.xp || 0) + xpAward
+        state.coins = (state.coins || 0) + coinsAward
+        state.updatedAt = now
+
+        // persist state and task log
+        await dbpg.upsertState(userId, state)
+        await dbpg.query('insert into task_logs(id,user_id,task_key,xp_awarded,coins_awarded,source,proof,created_at) values(uuid_generate_v4(),$1,$2,$3,$4,$5,$6,to_timestamp($7/1000.0))', [userId, taskKey, xpAward, coinsAward, source || 'manual', proof || null, now])
+        await dbpg.insertLog({ userId, event: 'task_complete', meta: { task_key: taskKey, xp_awarded: xpAward, streak: state.streak }, at: now })
+
+        return res.json({ ok: true, xp: state.xp, coins: state.coins, streak: state.streak })
+      } catch (err) {
+        console.error('pg task complete error', err)
+        return res.status(500).json({ error: 'db error' })
+      }
+    })().catch(e=>{ console.error(e); res.status(500).json({error:'internal'}) })
+    return
+  }
+
+  // Basic anti-fraud checks
+  const userId = req.user.id
+  const now = Date.now()
+
+  // identical submissions limit: max 10 per hour
+  const oneHourAgo = now - 60 * 60 * 1000
+  const recentSame = (db.taskLogs || []).filter(l => l.userId === userId && l.task_key === task_key && l.at >= oneHourAgo)
+  if (recentSame.length >= 10) return res.status(429).json({ error: 'too many submissions for this task type recently' })
+
+  // daily XP cap
+  const startOfDay = new Date().setHours(0,0,0,0)
+  const dailyXp = (db.taskLogs || []).filter(l => l.userId === userId && l.at >= startOfDay).reduce((s, x) => s + (x.xp_awarded || 0), 0)
+  const DAILY_CAP = 10000 // configurable
+
+  // compute xp award (simple version: base_xp * multipliers)
+  let xpAward = task.base_xp || 10
+  // TODO: add streak/verification multipliers; require proof if verification required
+  if (task.verification === 'auto' && !proof) return res.status(400).json({ error: 'proof required for this task' })
+
+  if (dailyXp + xpAward > DAILY_CAP) return res.status(400).json({ error: 'daily xp cap exceeded' })
+
+  const coinsAward = Math.floor(xpAward / 5)
+
+  // update or insert state for user
+  let st = db.states.find(s => s.userId === userId)
+  if (!st) {
+    st = { userId, state: { xp: xpAward, coins: coinsAward, createdAt: now, updatedAt: now } }
+    db.states.push(st)
+  } else {
+    // Streak tracking and bonuses
+    st.state.streak = st.state.streak || { lastDay: null, current: 0 }
+    const todayKey = new Date(now).toISOString().slice(0,10)
+    const yesterdayKey = new Date(now - 24*60*60*1000).toISOString().slice(0,10)
+    const lastDay = st.state.streak.lastDay
+    if (lastDay !== todayKey) {
+      if (lastDay === yesterdayKey) {
+        st.state.streak.current = (st.state.streak.current || 0) + 1
+      } else {
+        st.state.streak.current = 1
+      }
+      st.state.streak.lastDay = todayKey
+    }
+
+    // compute streak bonus multipliers (week / two weeks / month)
+    const streakDays = st.state.streak.current || 0
+    let streakMultiplier = 0
+    if (streakDays >= 30) streakMultiplier = 1.0
+    else if (streakDays >= 14) streakMultiplier = 0.5
+    else if (streakDays >= 7) streakMultiplier = 0.2
+
+    const extraXp = Math.floor(xpAward * streakMultiplier)
+    const extraCoins = Math.floor(coinsAward * streakMultiplier)
+
+    st.state.xp = (st.state.xp || 0) + xpAward + extraXp
+    st.state.coins = (st.state.coins || 0) + coinsAward + extraCoins
+    st.updatedAt = now
+
+    // attach bonus info for logs
+    xpAward = xpAward + extraXp
+    coinsAward = coinsAward + extraCoins
+  }
+
+  // add task log
+  db.taskLogs = db.taskLogs || []
+  db.taskLogs.push({ id: uuidv4(), userId, task_key, xp_awarded: xpAward, coins_awarded: coinsAward, source: source || 'manual', proof: proof || null, at: now, streak: (st.state && st.state.streak) || null })
+
+  // append to analytics logs too
+  db.logs = db.logs || []
+  db.logs.push({ userId, event: 'task_complete', task_key, xp_awarded: xpAward, at: now, streak: (st.state && st.state.streak) || null })
+
+  writeDB(db)
+
+  res.json({ ok: true, xp: st.state.xp, coins: st.state.coins })
+})
+
+// --- Levels API (uses server/levels.json)
+const LEVELS_PATH = path.join(__dirname, 'levels.json')
+function loadLevels(){
+  try { return JSON.parse(fs.readFileSync(LEVELS_PATH, 'utf8')) } catch(e){ return null }
+}
+
+app.get('/api/levels/:level', (req, res) => {
+  const lvl = parseInt(req.params.level || '1', 10)
+  if (isNaN(lvl) || lvl < 1) return res.status(400).json({ error: 'invalid level' })
+  const levels = loadLevels()
+  if (!levels) return res.status(500).json({ error: 'levels not generated' })
+  const entry = levels[lvl]
+  if (!entry) return res.status(404).json({ error: 'level not precomputed' })
+  res.json({ level: lvl, xp_for_level: entry.xp_for_level, cumulative_xp: entry.cumulative_xp })
+})
